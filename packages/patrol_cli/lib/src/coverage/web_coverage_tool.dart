@@ -9,6 +9,8 @@ import 'package:patrol_cli/src/base/logger.dart';
 import 'package:patrol_cli/src/coverage/coverage_common.dart';
 import 'package:uuid/uuid.dart';
 
+import 'compiled_web_coverage.dart';
+
 /// Generates a Dart coverage report for web test runs.
 ///
 /// The browser has no Dart VM, so the Playwright runner records Chrome's JS
@@ -267,8 +269,11 @@ class WebCoverageStream {
   final _hitMap = <String, coverage.HitMap>{};
   final _pending = <String, Map<String, coverage.HitMap>>{};
   final _completed = <String>{};
-  final _assets = <String, (String, String)>{};
+  final _assets = <String, (String, String, CompiledWebCoverage?)>{};
   final _excluded = <String>{};
+  final _compileMaps =
+      io.Platform.environment['PATROL_WEB_COVERAGE_COMPILED_MAPS'] == 'true';
+  final _timings = io.Platform.environment['PATROL_WEB_COVERAGE_TIMINGS'];
   static const _cacheLimit = 128 * 1024 * 1024;
   var _cacheBytes = 0;
 
@@ -311,13 +316,18 @@ class WebCoverageStream {
         continue;
       }
       try {
+        final conversionTime = Stopwatch();
         final testHits = <String, coverage.HitMap>{};
         final cached = <String>{};
         final excluded = <String>{};
         await for (final line
             in utf8.decoder.bind(request).transform(const LineSplitter())) {
           final entry = jsonDecode(line) as Map<String, dynamic>;
+          if (_timings != null) {
+            conversionTime.start();
+          }
           await _convertScript(entry, testHits, cached, excluded);
+          conversionTime.stop();
         }
         if (request.headers.value('x-patrol-final-attempt') == 'true') {
           if (_completed.add(testId)) {
@@ -326,6 +336,12 @@ class WebCoverageStream {
           }
         } else if (!_completed.contains(testId)) {
           _pending[testId] = testHits;
+        }
+        if (_timings case final path?) {
+          io.File(path).writeAsStringSync(
+            '${jsonEncode({'phase': 'convert', 'ms': conversionTime.elapsedMicroseconds / 1000})}\n',
+            mode: io.FileMode.append,
+          );
         }
         response.headers.contentType = io.ContentType.json;
         response.write(
@@ -377,26 +393,45 @@ class WebCoverageStream {
       return;
     }
     final source = asset?.$1 ?? entry['source'] as String;
+    CompiledWebCoverage? compiled = asset?.$3;
     if (asset != null) {
       cached.add(key);
     } else {
-      final bytes = (source.length + sourceMap.length) * 2;
+      if (_compileMaps) {
+        try {
+          compiled = CompiledWebCoverage.prepare(
+            source,
+            sourceMap,
+            resolveSource,
+          );
+        } on FormatException {
+          // Use the existing converter's handling of invalid source maps.
+        }
+      }
+      final bytes =
+          (source.length + sourceMap.length) * 2 +
+          (compiled?.estimatedBytes ?? 0);
       if (_cacheBytes + bytes <= _cacheLimit) {
-        _assets[key] = (source, sourceMap);
+        _assets[key] = (source, sourceMap, compiled);
         _cacheBytes += bytes;
         cached.add(key);
       }
     }
 
-    final parsed = await coverage.parseChromeCoverage(
-      [entry],
-      (_) async => source,
-      (_) async => sourceMap,
-      (url, _) async => resolveSource(url),
-    );
-    final scriptHits = await coverage.HitMap.parseJson(
-      (parsed['coverage'] as List).cast<Map<String, dynamic>>(),
-    );
+    final Map<String, coverage.HitMap> scriptHits;
+    if (compiled != null) {
+      scriptHits = compiled.hits(entry);
+    } else {
+      final parsed = await coverage.parseChromeCoverage(
+        [entry],
+        (_) async => source,
+        (_) async => sourceMap,
+        (url, _) async => resolveSource(url),
+      );
+      scriptHits = await coverage.HitMap.parseJson(
+        (parsed['coverage'] as List).cast<Map<String, dynamic>>(),
+      );
+    }
     // Match the existing converter's union of covered lines within one test,
     // even if several scripts map back to the same Dart line.
     for (final sourceHits in scriptHits.entries) {
