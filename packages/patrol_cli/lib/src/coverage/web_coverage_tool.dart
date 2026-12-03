@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io' as io;
 
 import 'package:coverage/coverage.dart' as coverage;
 import 'package:file/file.dart';
 import 'package:glob/glob.dart';
 import 'package:patrol_cli/src/base/logger.dart';
 import 'package:patrol_cli/src/coverage/coverage_common.dart';
+import 'package:uuid/uuid.dart';
 
 /// Generates a Dart coverage report for web test runs.
 ///
@@ -36,6 +39,30 @@ class WebCoverageTool {
     }
     await dir.create(recursive: true);
     return dir;
+  }
+
+  Future<WebCoverageStream> startStream({
+    required String flutterPackageName,
+    required Set<RegExp> packagesRegExps,
+    required Set<Glob> ignoreGlobs,
+    required bool includeWorkspacePackages,
+  }) async {
+    final packages = await getCoveragePackages(
+      rootDirectory: _rootDirectory,
+      packagesRegExps: packagesRegExps,
+      includeWorkspacePackages: includeWorkspacePackages,
+      logger: _logger,
+    );
+    final server = await io.HttpServer.bind(io.InternetAddress.loopbackIPv4, 0);
+    return WebCoverageStream._(
+      server: server,
+      rootDirectory: _rootDirectory,
+      fs: _fs,
+      logger: _logger,
+      appPackageName: flutterPackageName,
+      packages: packages,
+      ignoreGlobs: ignoreGlobs,
+    );
   }
 
   Future<void> run({
@@ -205,6 +232,183 @@ class WebCoverageTool {
         .childDirectory('assets')
         .childFile('$hash.$extension')
         .readAsString();
+  }
+}
+
+/// A run-scoped coverage receiver. Reading one HTTP request at a time lets
+/// socket backpressure keep concurrent browser workers from filling the heap.
+class WebCoverageStream {
+  WebCoverageStream._({
+    required io.HttpServer server,
+    required Directory rootDirectory,
+    required FileSystem fs,
+    required Logger logger,
+    required String appPackageName,
+    required Set<String> packages,
+    required Set<Glob> ignoreGlobs,
+  }) : _server = server,
+       _rootDirectory = rootDirectory,
+       _fs = fs,
+       _logger = logger,
+       _appPackageName = appPackageName,
+       _packages = packages,
+       _ignoreGlobs = ignoreGlobs {
+    unawaited(_serve());
+  }
+
+  final io.HttpServer _server;
+  final Directory _rootDirectory;
+  final FileSystem _fs;
+  final Logger _logger;
+  final String _appPackageName;
+  final Set<String> _packages;
+  final Set<Glob> _ignoreGlobs;
+  final _route = '/${const Uuid().v4()}';
+  final _hitMap = <String, coverage.HitMap>{};
+  final _pending = <String, Map<String, coverage.HitMap>>{};
+  final _completed = <String>{};
+  final _assets = <String, (String, String)>{};
+  final _excluded = <String>{};
+  static const _cacheLimit = 128 * 1024 * 1024;
+  var _cacheBytes = 0;
+
+  Uri get endpoint => Uri(
+    scheme: 'http',
+    host: _server.address.address,
+    port: _server.port,
+    path: _route,
+  );
+
+  Future<void> close() => _server.close(force: true);
+
+  Future<int> writeReport() async {
+    _pending.values.forEach(_hitMap.merge);
+    final count = _completed.length + _pending.length;
+    _logger.info('Streamed web coverage from $count tests');
+    if (_hitMap.isEmpty) {
+      _logger.warn('Streamed coverage did not map to any Dart sources');
+      return 0;
+    }
+    await formatAndSaveLcovReport(
+      fs: _fs,
+      hitMap: _hitMap,
+      packagePath: _rootDirectory.path,
+      ignoreGlobs: _ignoreGlobs,
+      logger: _logger,
+    );
+    return count;
+  }
+
+  Future<void> _serve() async {
+    await for (final request in _server) {
+      final response = request.response;
+      final testId = request.headers.value('x-patrol-test-id');
+      if (request.method != 'POST' ||
+          request.uri.path != _route ||
+          testId == null) {
+        response.statusCode = io.HttpStatus.notFound;
+        await response.close();
+        continue;
+      }
+      try {
+        final testHits = <String, coverage.HitMap>{};
+        final cached = <String>{};
+        final excluded = <String>{};
+        await for (final line
+            in utf8.decoder.bind(request).transform(const LineSplitter())) {
+          final entry = jsonDecode(line) as Map<String, dynamic>;
+          await _convertScript(entry, testHits, cached, excluded);
+        }
+        if (request.headers.value('x-patrol-final-attempt') == 'true') {
+          if (_completed.add(testId)) {
+            _pending.remove(testId);
+            _hitMap.merge(testHits);
+          }
+        } else if (!_completed.contains(testId)) {
+          _pending[testId] = testHits;
+        }
+        response.headers.contentType = io.ContentType.json;
+        response.write(
+          jsonEncode({
+            'cached': cached.toList(),
+            'excluded': excluded.toList(),
+          }),
+        );
+        await response.close();
+      } on Object catch (error) {
+        _logger.warn('Web coverage stream failed for $testId: $error');
+        response.statusCode = io.HttpStatus.badRequest;
+        await response.close();
+      }
+    }
+  }
+
+  Future<void> _convertScript(
+    Map<String, dynamic> entry,
+    Map<String, coverage.HitMap> testHits,
+    Set<String> cached,
+    Set<String> excluded,
+  ) async {
+    final key = entry['key'] as String;
+    final scriptUrl = entry['url'] as String;
+    if (_excluded.contains(key)) {
+      excluded.add(key);
+      return;
+    }
+
+    Uri? resolveSource(String sourceUrl) {
+      final uri = resolveDartSourceUri(
+        sourceUrl: sourceUrl,
+        scriptUrl: scriptUrl,
+        appPackageName: _appPackageName,
+      );
+      return _packages.isEmpty || _packages.contains(_packageNameOf(uri))
+          ? uri
+          : null;
+    }
+
+    final asset = _assets[key];
+    final sourceMap = asset?.$2 ?? entry['sourceMap'] as String;
+    if (asset == null &&
+        _packages.isNotEmpty &&
+        !_hasSelectedSource(sourceMap, resolveSource)) {
+      _excluded.add(key);
+      excluded.add(key);
+      return;
+    }
+    final source = asset?.$1 ?? entry['source'] as String;
+    if (asset != null) {
+      cached.add(key);
+    } else {
+      final bytes = (source.length + sourceMap.length) * 2;
+      if (_cacheBytes + bytes <= _cacheLimit) {
+        _assets[key] = (source, sourceMap);
+        _cacheBytes += bytes;
+        cached.add(key);
+      }
+    }
+
+    final parsed = await coverage.parseChromeCoverage(
+      [entry],
+      (_) async => source,
+      (_) async => sourceMap,
+      (url, _) async => resolveSource(url),
+    );
+    final scriptHits = await coverage.HitMap.parseJson(
+      (parsed['coverage'] as List).cast<Map<String, dynamic>>(),
+    );
+    // Match the existing converter's union of covered lines within one test,
+    // even if several scripts map back to the same Dart line.
+    for (final sourceHits in scriptHits.entries) {
+      final lines = testHits
+          .putIfAbsent(sourceHits.key, coverage.HitMap.new)
+          .lineHits;
+      for (final hit in sourceHits.value.lineHits.entries) {
+        if (hit.value > (lines[hit.key] ?? -1)) {
+          lines[hit.key] = hit.value;
+        }
+      }
+    }
   }
 }
 

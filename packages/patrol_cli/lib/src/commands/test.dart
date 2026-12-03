@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:glob/glob.dart';
 import 'package:patrol_cli/src/analytics/analytics.dart';
@@ -357,7 +358,18 @@ See https://github.com/leancodepl/patrol/issues/1316 to learn more.
       testServerPort: super.testServerPort,
     );
 
-    final webCoverageDataDir = coverageMode == CoverageMode.web
+    final webCoverageStream =
+        coverageMode == CoverageMode.web &&
+            Platform.environment['PATROL_WEB_STREAM_COVERAGE'] == 'true'
+        ? await _webCoverageTool.startStream(
+            flutterPackageName: config.flutterPackageName,
+            packagesRegExps: coveragePackages,
+            ignoreGlobs: ignoreGlobs,
+            includeWorkspacePackages: coverageWorkspace,
+          )
+        : null;
+    final webCoverageDataDir =
+        coverageMode == CoverageMode.web && webCoverageStream == null
         ? (await _webCoverageTool.prepareDataDirectory()).path
         : null;
 
@@ -402,6 +414,7 @@ See https://github.com/leancodepl/patrol/issues/1316 to learn more.
       storageState: stringArg('web-storage-state'),
       acceptDownloads: optionalBoolArg('web-accept-downloads'),
       coverageDir: webCoverageDataDir,
+      coverageEndpoint: webCoverageStream?.endpoint,
     );
 
     // No need to build web app for testing. It's done in the execute method.
@@ -425,26 +438,35 @@ See https://github.com/leancodepl/patrol/issues/1316 to learn more.
       );
     }
 
-    final allPassed = await _execute(
-      flutterOpts,
-      androidOpts,
-      iosOpts,
-      macosOpts,
-      webOpts,
-      uninstall: uninstall,
-      device: device,
-      showFlutterLogs: boolArg('show-flutter-logs'),
-      hideTestSteps: boolArg('hide-test-steps'),
-      clearTestSteps: boolArg('clear-test-steps'),
-      testDirectory: testDirectory,
-      screenshotsOutputDir:
-          stringArg('screenshots-output-dir') ?? '$testDirectory/screenshots',
-    );
+    final bool allPassed;
+    try {
+      allPassed = await _execute(
+        flutterOpts,
+        androidOpts,
+        iosOpts,
+        macosOpts,
+        webOpts,
+        uninstall: uninstall,
+        device: device,
+        showFlutterLogs: boolArg('show-flutter-logs'),
+        hideTestSteps: boolArg('hide-test-steps'),
+        clearTestSteps: boolArg('clear-test-steps'),
+        testDirectory: testDirectory,
+        screenshotsOutputDir:
+            stringArg('screenshots-output-dir') ?? '$testDirectory/screenshots',
+      );
+    } finally {
+      await webCoverageStream?.close();
+    }
 
     // Converted after the run, once the runner has written the raw JS coverage.
     // _execute signals failures via its return value, so failed runs still
     // produce a report.
-    if (coverageMode == CoverageMode.web) {
+    if (webCoverageStream != null) {
+      if (await webCoverageStream.writeReport() == 0) {
+        return 1;
+      }
+    } else if (coverageMode == CoverageMode.web) {
       await _webCoverageTool.run(
         flutterPackageName: config.flutterPackageName,
         packagesRegExps: coveragePackages,
