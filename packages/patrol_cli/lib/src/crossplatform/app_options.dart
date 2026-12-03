@@ -558,6 +558,7 @@ class WebAppOptions {
     this.storageState,
     this.acceptDownloads,
     this.coverageDir,
+    this.coverageEndpoint,
   });
 
   final FlutterAppOptions flutter;
@@ -606,6 +607,7 @@ class WebAppOptions {
   /// Directory for the Playwright runner's raw JS coverage data; when set,
   /// coverage collection is enabled.
   final String? coverageDir;
+  final Uri? coverageEndpoint;
 
   /// Translates these options into environment variables consumed by the
   /// Playwright web runner. Unset options are omitted.
@@ -646,6 +648,7 @@ class WebAppOptions {
       'PATROL_WEB_STORAGE_STATE': storageState,
       'PATROL_WEB_ACCEPT_DOWNLOADS': acceptDownloads,
       'PATROL_WEB_COVERAGE_DIR': coverageDir,
+      'PATROL_WEB_COVERAGE_ENDPOINT': coverageEndpoint,
       if (coverageDir != null) 'PATROL_WEB_COVERAGE_SHARED_ASSETS': 'true',
     };
 
