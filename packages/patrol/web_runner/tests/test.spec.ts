@@ -1,5 +1,5 @@
 import { test as base } from "@playwright/test"
-import { startCoverage, stopAndSaveCoverage } from "./coverage"
+import { flushCoverageUpload, recordCoverageTiming, startCoverage, stopAndSaveCoverage } from "./coverage"
 import { initialise } from "./initialise"
 import { logger } from "./logger"
 import { PageManager } from "./pageManager"
@@ -25,6 +25,7 @@ export const patrolTest = base.extend({
       console.log(`Playwright: ${text}`)
     })
 
+    const setupStarted = performance.now()
     await startCoverage(page)
 
     await page.goto("/", { waitUntil: "load" })
@@ -34,7 +35,10 @@ export const patrolTest = base.extend({
 
     await initialise(page)
 
+    recordCoverageTiming("setup", setupStarted)
+    const testStarted = performance.now()
     await use(page)
+    recordCoverageTiming("test", testStarted)
 
     await stopAndSaveCoverage(page, testInfo)
 
@@ -46,6 +50,8 @@ export const patrolTest = base.extend({
     }
   },
 })
+
+patrolTest.afterAll(flushCoverageUpload)
 
 for (const { name, skip, tags } of tests) {
   patrolTest(name, { tag: tags }, async ({ page }) => {
