@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Add experimental compiled source-map reuse for streaming web coverage to reduce per-test
+  JavaScript-to-Dart conversion time.
+- Add experimental streaming web coverage. Set `PATROL_WEB_STREAM_COVERAGE=true` with a
+  compatible `patrol` package to generate LCOV without writing raw coverage files.
 - Use shared web coverage assets when supported by the installed `patrol` package. Convert captures
   one at a time and skip scripts whose source maps contain none of the selected Dart packages.
 - When Chromium cannot be installed for web tests because the OS is newer than the Playwright

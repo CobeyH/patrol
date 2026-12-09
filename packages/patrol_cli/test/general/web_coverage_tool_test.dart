@@ -352,5 +352,83 @@ void main() {
       expect(io.Directory(dir.path).existsSync(), isTrue);
       expect(stale.existsSync(), isFalse);
     });
+
+    test('streams shared scripts and uses the latest retry coverage', () async {
+      writePackageConfig();
+      io.File('${tempDir.path}/lib/main.dart')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('void main() {}\n');
+      final receiver = await tool.startStream(
+        flutterPackageName: 'example_app',
+        packagesRegExps: {RegExp('example_app')},
+        ignoreGlobs: {},
+        includeWorkspacePackages: false,
+      );
+      addTearDown(receiver.close);
+      final client = io.HttpClient();
+      addTearDown(() => client.close(force: true));
+
+      Future<String> send(
+        List<Map<String, Object>> entries, {
+        required bool finalAttempt,
+      }) async {
+        final request = await client.postUrl(receiver.endpoint);
+        request.headers.set('x-patrol-test-id', 'retried-test');
+        request.headers.set('x-patrol-final-attempt', '$finalAttempt');
+        for (final entry in entries) {
+          request.writeln(jsonEncode(entry));
+        }
+        final response = await request.close();
+        expect(response.statusCode, io.HttpStatus.ok);
+        return utf8.decoder.bind(response).join();
+      }
+
+      Map<String, Object> script({
+        required bool firstAttempt,
+        required String id,
+      }) => {
+        'key': 'shared-script',
+        'url': 'http://localhost:8080/main.dart.js',
+        'scriptId': id,
+        if (firstAttempt) ...{
+          'source': 'aaaa\nbbbb\n',
+          'sourceMap': jsonEncode({
+            'version': 3,
+            'sources': ['org-dartlang-app:///lib/main.dart'],
+            'names': <String>[],
+            'mappings': 'AAAA;AACA',
+          }),
+        },
+        'functions': [
+          {
+            'ranges': [
+              {'startOffset': 0, 'endOffset': 5, 'count': firstAttempt ? 1 : 0},
+              {
+                'startOffset': 5,
+                'endOffset': 10,
+                'count': firstAttempt ? 0 : 1,
+              },
+            ],
+          },
+        ],
+      };
+
+      final response = await send([
+        script(firstAttempt: true, id: '1'),
+      ], finalAttempt: false);
+      expect(response, contains('"cached":["shared-script"]'));
+      await send([
+        script(firstAttempt: false, id: '2'),
+        script(firstAttempt: false, id: '3'),
+      ], finalAttempt: true);
+      expect(await receiver.writeReport(), 1);
+
+      final report = reportFs
+          .file('coverage/patrol_lcov.info')
+          .readAsStringSync();
+      expect(report, contains('DA:1,0'));
+      expect(report, contains('DA:2,1'));
+      expect(tool.dataDirectory.existsSync(), isFalse);
+    });
   });
 }

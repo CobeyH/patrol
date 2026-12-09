@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Experimentally reuse Chromium script identities and overlap coverage uploads with the next test
+  when streaming web coverage is enabled.
+- Stream Chromium coverage to compatible versions of `patrol_cli` when the experimental
+  `PATROL_WEB_STREAM_COVERAGE` mode is enabled.
 - Share compiled JavaScript and source maps across web coverage captures when the CLI supports it,
   reducing the disk space needed for suites with many tests.
 - Fix `patrol develop` never reporting the end of a run, so `patrol mcp` waited for it until the timeout,
